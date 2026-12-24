@@ -411,15 +411,23 @@ class SkyloomWorker:
         self.last_blender_ver = resolved_ver
         return blend_path, detected_ver, resolved_ver, blender_bin
 
-    def _should_use_xvfb(self, job: dict) -> bool:
-        if shutil.which("xvfb-run") is None:
-            return False
+    def _has_nvidia_egl(self) -> bool:
+        return self.gpu_name != "CPU" and Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json").exists()
+
+    def _build_render_env(self, use_egl: bool) -> dict[str, str]:
+        env = os.environ.copy()
+        if use_egl:
+            env.pop("DISPLAY", None)
+            env["__EGL_VENDOR_LIBRARY_FILENAMES"] = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
+            env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+        return env
+
+    def _needs_eevee_context(self, job: dict) -> bool:
         engine_ov = (job.get("engine_override") or "").upper()
         if engine_ov == "CYCLES":
             return False
         if engine_ov == "EEVEE":
             return True
-        # Inspect preflight metadata when engine is set to "Follow .blend"
         preflight_raw = job.get("preflight_json")
         if preflight_raw:
             try:
@@ -428,6 +436,14 @@ class SkyloomWorker:
             except Exception:
                 pass
         return True
+
+    def _should_use_xvfb(self, job: dict) -> bool:
+        if not self._needs_eevee_context(job):
+            return False
+        # Prefer native headless NVIDIA EGL GPU when available; only fall back to CPU Xvfb otherwise.
+        if self._has_nvidia_egl():
+            return False
+        return shutil.which("xvfb-run") is not None
 
     def inspect_job(self, job: dict) -> None:
         job_id = job["id"]
@@ -467,11 +483,20 @@ class SkyloomWorker:
                     "--",
                     json.dumps(cfg),
                 ]
-                if self._should_use_xvfb(job):
+                use_egl = self._needs_eevee_context(job) and self._has_nvidia_egl()
+                use_xvfb = self._should_use_xvfb(job)
+                if use_xvfb:
                     cmd = ["xvfb-run", "-a", *cmd]
 
-                log_line("Running pre-flight: " + " ".join(cmd))
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                log_line(f"Running pre-flight ({'EGL GPU' if use_egl else 'Xvfb' if use_xvfb else 'headless'}): " + " ".join(cmd))
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=self._build_render_env(use_egl),
+                )
                 report: dict = {}
                 assert proc.stdout is not None
                 for raw in proc.stdout:
@@ -567,7 +592,9 @@ class SkyloomWorker:
                     "--",
                     json.dumps(override_cfg),
                 ]
-                if self._should_use_xvfb(job):
+                use_egl = self._needs_eevee_context(job) and self._has_nvidia_egl()
+                use_xvfb = self._should_use_xvfb(job)
+                if use_xvfb:
                     cmd = ["xvfb-run", "-a", *cmd]
 
                 self.heartbeat("rendering", job_id)
@@ -575,14 +602,21 @@ class SkyloomWorker:
                     job_id,
                     status="rendering",
                     progress_pct=20,
-                    progress_detail="Starting Blender...",
+                    progress_detail=f"Starting Blender ({'EGL GPU' if use_egl else 'Xvfb' if use_xvfb else 'CUDA/OptiX'})...",
                     detected_version=detected_ver,
                     active_blender_version=resolved_ver,
                     log_tail="\n".join(logs),
                 )
 
-                log_line("Running: " + " ".join(cmd))
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+                log_line(f"Running ({'EGL GPU' if use_egl else 'Xvfb' if use_xvfb else 'headless'}): " + " ".join(cmd))
+                proc = subprocess.Popen(
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    bufsize=1,
+                    env=self._build_render_env(use_egl),
+                )
 
                 scene_info: dict = {}
                 last_report = 0.0
