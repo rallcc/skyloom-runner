@@ -412,7 +412,28 @@ class SkyloomWorker:
         return blend_path, detected_ver, resolved_ver, blender_bin
 
     def _has_nvidia_egl(self) -> bool:
-        return self.gpu_name != "CPU" and Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json").exists()
+        if self.gpu_name == "CPU":
+            return False
+        icd = Path("/usr/share/glvnd/egl_vendor.d/10_nvidia.json")
+        if icd.exists():
+            return True
+        # Colab ships libEGL_nvidia.so.0 under /usr/lib64-nvidia without the glvnd ICD JSON.
+        candidates = [
+            Path("/usr/lib64-nvidia/libEGL_nvidia.so.0"),
+            Path("/usr/lib/x86_64-linux-gnu/libEGL_nvidia.so.0"),
+        ]
+        for lib in candidates:
+            if lib.exists():
+                try:
+                    icd.parent.mkdir(parents=True, exist_ok=True)
+                    icd.write_text(json.dumps({
+                        "file_format_version": "1.0.0",
+                        "ICD": {"library_path": str(lib)},
+                    }))
+                    return True
+                except Exception:
+                    return False
+        return False
 
     def _build_render_env(self, use_egl: bool) -> dict[str, str]:
         env = os.environ.copy()
@@ -420,6 +441,7 @@ class SkyloomWorker:
             env.pop("DISPLAY", None)
             env["__EGL_VENDOR_LIBRARY_FILENAMES"] = "/usr/share/glvnd/egl_vendor.d/10_nvidia.json"
             env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+            env["EGL_PLATFORM"] = "device"
         return env
 
     def _needs_eevee_context(self, job: dict) -> bool:
