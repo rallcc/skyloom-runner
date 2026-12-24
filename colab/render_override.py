@@ -240,8 +240,10 @@ def run_render(cfg: dict, scene: bpy.types.Scene) -> None:
     render_type = cfg.get("render_type") or "still"
 
     if render_type == "animation":
-        # Render frames as PNG sequence; worker encodes MP4 via ffmpeg or zips them
+        # Render frames as PNG sequence; skip existing frames restored from R2 checkpoints
         set_image_format(scene, "PNG")
+        scene.render.use_overwrite = False
+        scene.render.use_placeholder = False
     elif output_format == "JPG":
         set_image_format(scene, "JPEG", quality=95)
     elif output_format == "EXR":

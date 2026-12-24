@@ -21,6 +21,7 @@ import time
 import uuid
 import zipfile
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Optional
@@ -319,6 +320,44 @@ class SkyloomWorker:
             )
             r.raise_for_status()
 
+    def list_checkpoint_frames(self, job_id: str) -> list[str]:
+        try:
+            r = self.session.get(f"{self.base_url}/api/worker/jobs/{job_id}/frames", timeout=30)
+            if r.ok:
+                return list(r.json().get("frames") or [])
+        except Exception as exc:
+            print(f"[checkpoint list warning] {exc}", flush=True)
+        return []
+
+    def download_checkpoint_frame(self, job_id: str, filename: str, dest: Path) -> bool:
+        try:
+            with self.session.get(
+                f"{self.base_url}/api/worker/jobs/{job_id}/frames/{filename}", stream=True, timeout=60
+            ) as r:
+                if not r.ok:
+                    return False
+                with open(dest, "wb") as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if chunk:
+                            f.write(chunk)
+                return True
+        except Exception as exc:
+            print(f"[checkpoint download warning] {filename}: {exc}", flush=True)
+            return False
+
+    def upload_checkpoint_frame(self, job_id: str, frame_path: Path) -> None:
+        try:
+            with open(frame_path, "rb") as f:
+                r = self.session.put(
+                    f"{self.base_url}/api/worker/jobs/{job_id}/frames/{frame_path.name}",
+                    data=f,
+                    headers={"Content-Type": "image/png"},
+                    timeout=60,
+                )
+                r.raise_for_status()
+        except Exception as exc:
+            print(f"[checkpoint upload warning] {frame_path.name}: {exc}", flush=True)
+
     def upload_output(self, job_id: str, file_path: Path, filename: str, log_tail: str, est_cu: float) -> None:
         size = file_path.stat().st_size
         if size <= SINGLE_UPLOAD_LIMIT:
@@ -587,6 +626,22 @@ class SkyloomWorker:
                 output_format = (job.get("output_format") or "PNG").upper()
                 output_pattern = str(output_dir / ("frame_####" if render_type == "animation" else "render_####"))
 
+                # Restore any existing animation PNG checkpoints from R2 for crash-safe resume
+                restored_frames: set[str] = set()
+                if render_type == "animation":
+                    existing = self.list_checkpoint_frames(job_id)
+                    if existing:
+                        self.report_progress(
+                            job_id,
+                            status="downloading",
+                            progress_pct=18,
+                            progress_detail=f"Resuming: restoring {len(existing)} frame(s) from R2...",
+                        )
+                        for fname in existing:
+                            if self.download_checkpoint_frame(job_id, fname, output_dir / fname):
+                                restored_frames.add(fname)
+                        log_line(f"Resumed from R2 checkpoints: restored {len(restored_frames)} frame(s)")
+
                 override_cfg = {
                     "mode": "render",
                     "render_type": render_type,
@@ -651,74 +706,86 @@ class SkyloomWorker:
                 eta_sec: Optional[int] = None
 
                 fra_re = re.compile(r"Fra:(\d+)")
-                saved_re = re.compile(r"Saved:\s*'.*?(?:frame|render)_(\d+)\.(?:png|jpg|jpeg|exr)'", re.IGNORECASE)
+                saved_re = re.compile(r"Saved:\s*'.*?((?:frame|render)_(\d+)\.(?:png|jpg|jpeg|exr))'", re.IGNORECASE)
                 sample_re = re.compile(r"Sample\s+(\d+)/(\d+)")
+                ckpt_pool = ThreadPoolExecutor(max_workers=2) if render_type == "animation" else None
+                uploaded_ckpt: set[str] = set(restored_frames)
 
-                assert proc.stdout is not None
-                for raw_line in proc.stdout:
-                    line = raw_line.rstrip()
-                    if not line:
-                        continue
-                    logs.append(line)
+                try:
+                    assert proc.stdout is not None
+                    for raw_line in proc.stdout:
+                        line = raw_line.rstrip()
+                        if not line:
+                            continue
+                        logs.append(line)
 
-                    if line.startswith("SKYLOOM_INFO:"):
-                        try:
-                            scene_info = json.loads(line.split("SKYLOOM_INFO:", 1)[1])
-                        except Exception:
-                            pass
-                        continue
+                        if line.startswith("SKYLOOM_INFO:"):
+                            try:
+                                scene_info = json.loads(line.split("SKYLOOM_INFO:", 1)[1])
+                            except Exception:
+                                pass
+                            continue
 
-                    m_fra = fra_re.search(line)
-                    m_saved = saved_re.search(line)
-                    m_sample = sample_re.search(line)
-                    if render_type == "animation" and (m_fra or m_saved):
-                        cur_f = int((m_saved or m_fra).group(1))
-                        fs = int(scene_info.get("frame_start", cur_f))
-                        fe = int(scene_info.get("frame_end", cur_f))
-                        total_f = max(1, fe - fs + 1)
-                        done_f = max(1, cur_f - fs + 1)
-                        frac = max(0.0, min(1.0, done_f / total_f))
-                        current_pct = 20 + int(frac * 70)
-                        current_detail = f"Frame {cur_f} ({done_f}/{total_f})"
+                        m_fra = fra_re.search(line)
+                        m_saved = saved_re.search(line)
+                        m_sample = sample_re.search(line)
+                        if render_type == "animation" and (m_fra or m_saved):
+                            cur_f = int(m_saved.group(2) if m_saved else m_fra.group(1))
+                            fs = int(scene_info.get("frame_start", cur_f))
+                            fe = int(scene_info.get("frame_end", cur_f))
+                            total_f = max(1, fe - fs + 1)
+                            done_f = max(1, cur_f - fs + 1)
+                            frac = max(0.0, min(1.0, done_f / total_f))
+                            current_pct = 20 + int(frac * 70)
+                            current_detail = f"Frame {cur_f} ({done_f}/{total_f})"
 
-                        if m_saved:
-                            now_ts = time.monotonic()
-                            if last_frame_ts is not None:
-                                delta = now_ts - last_frame_ts
-                                if 0.05 < delta < 3600:
-                                    frame_times.append(delta)
-                                    # Keep rolling average of last 10 frames (excludes initial warmup)
-                                    recent = frame_times[-10:]
-                                    sec_per_frame = sum(recent) / len(recent)
-                                    remaining = max(0, total_f - done_f)
-                                    eta_sec = int(sec_per_frame * remaining)
-                            last_frame_ts = now_ts
-                    elif m_sample:
-                        s_cur, s_tot = int(m_sample.group(1)), max(1, int(m_sample.group(2)))
-                        current_pct = 20 + int((s_cur / s_tot) * 70)
-                        current_detail = f"Sample {s_cur}/{s_tot}"
+                            if m_saved:
+                                saved_name = m_saved.group(1)
+                                saved_path = output_dir / saved_name
+                                if ckpt_pool and saved_name.lower().startswith("frame_") and saved_name.lower().endswith(".png"):
+                                    if saved_name not in uploaded_ckpt and saved_path.exists():
+                                        uploaded_ckpt.add(saved_name)
+                                        ckpt_pool.submit(self.upload_checkpoint_frame, job_id, saved_path)
 
-                    now = time.monotonic()
-                    if now - last_report >= 4.0:
-                        last_report = now
-                        est_cu = ((now - t_job_start) / 3600.0) * self.cu_per_hour
-                        hb = self.heartbeat("rendering", job_id)
-                        cancelled = self.report_progress(
-                            job_id,
-                            status="rendering",
-                            progress_pct=current_pct,
-                            progress_detail=current_detail,
-                            active_engine=scene_info.get("engine"),
-                            active_blender_version=scene_info.get("blender_version") or resolved_ver,
-                            sec_per_frame=sec_per_frame,
-                            eta_sec=eta_sec,
-                            est_cu=est_cu,
-                            log_tail="\n".join(logs),
-                        )
-                        if cancelled or hb.get("stop_requested"):
-                            log_line("Stop/Cancel requested by operator. Terminating Blender...")
-                            proc.terminate()
-                            break
+                                now_ts = time.monotonic()
+                                if last_frame_ts is not None:
+                                    delta = now_ts - last_frame_ts
+                                    if 0.05 < delta < 3600:
+                                        frame_times.append(delta)
+                                        recent = frame_times[-10:]
+                                        sec_per_frame = sum(recent) / len(recent)
+                                        remaining = max(0, total_f - done_f)
+                                        eta_sec = int(sec_per_frame * remaining)
+                                last_frame_ts = now_ts
+                        elif m_sample:
+                            s_cur, s_tot = int(m_sample.group(1)), max(1, int(m_sample.group(2)))
+                            current_pct = 20 + int((s_cur / s_tot) * 70)
+                            current_detail = f"Sample {s_cur}/{s_tot}"
+
+                        now = time.monotonic()
+                        if now - last_report >= 4.0:
+                            last_report = now
+                            est_cu = ((now - t_job_start) / 3600.0) * self.cu_per_hour
+                            hb = self.heartbeat("rendering", job_id)
+                            cancelled = self.report_progress(
+                                job_id,
+                                status="rendering",
+                                progress_pct=current_pct,
+                                progress_detail=current_detail,
+                                active_engine=scene_info.get("engine"),
+                                active_blender_version=scene_info.get("blender_version") or resolved_ver,
+                                sec_per_frame=sec_per_frame,
+                                eta_sec=eta_sec,
+                                est_cu=est_cu,
+                                log_tail="\n".join(logs),
+                            )
+                            if cancelled or hb.get("stop_requested"):
+                                log_line("Stop/Cancel requested by operator. Terminating Blender...")
+                                proc.terminate()
+                                break
+                finally:
+                    if ckpt_pool:
+                        ckpt_pool.shutdown(wait=True)
 
                 ret = proc.wait()
                 if cancelled:
