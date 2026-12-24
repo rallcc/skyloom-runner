@@ -1,0 +1,128 @@
+name: Skyloom Colab Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      gpu:
+        description: "Colab GPU accelerator (T4, L4, A100, G4)"
+        required: true
+        default: "L4"
+        type: choice
+        options:
+          - T4
+          - L4
+          - A100
+          - G4
+      exit_when_idle:
+        description: "Auto-exit and destroy Colab VM when queue is empty"
+        required: false
+        default: "true"
+        type: string
+      max_idle_seconds:
+        description: "Idle seconds before auto-exit"
+        required: false
+        default: "45"
+        type: string
+      warm_grace_seconds:
+        description: "Grace seconds to keep VM warm when jobs await approval"
+        required: false
+        default: "90"
+        type: string
+
+concurrency:
+  group: skyloom-colab-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  run-worker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout runner scripts
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install google-colab-cli
+        run: pip install -q google-colab-cli
+
+      - name: Write Google ADC credentials
+        env:
+          GOOGLE_ADC_JSON: ${{ secrets.GOOGLE_ADC_JSON }}
+        run: |
+          if [ -z "$GOOGLE_ADC_JSON" ]; then
+            echo "ERROR: GOOGLE_ADC_JSON secret is missing."
+            exit 1
+          fi
+          mkdir -p "$HOME/.config/gcloud"
+          printf '%s' "$GOOGLE_ADC_JSON" > "$HOME/.config/gcloud/application_default_credentials.json"
+          chmod 600 "$HOME/.config/gcloud/application_default_credentials.json"
+
+      - name: Launch Colab GPU worker (auto-destroys on exit)
+        env:
+          SKYLOOM_URL: ${{ secrets.SKYLOOM_URL }}
+          WORKER_API_KEY: ${{ secrets.WORKER_API_KEY }}
+          GPU_TYPE: ${{ inputs.gpu }}
+          EXIT_WHEN_IDLE: ${{ inputs.exit_when_idle }}
+          MAX_IDLE_SECONDS: ${{ inputs.max_idle_seconds }}
+          WARM_GRACE_SECONDS: ${{ inputs.warm_grace_seconds }}
+        run: |
+          set -euo pipefail
+          # Generate a minimal bootstrap script so sensitive job logs stay inside the private Skyloom dashboard.
+          cat <<'PY' > /tmp/skyloom_launch.py
+          import os, subprocess, sys
+          from pathlib import Path
+
+          subprocess.run(["apt-get", "-qq", "update"], check=True)
+          subprocess.run([
+              "apt-get", "-qq", "install", "-y",
+              "xvfb", "ffmpeg", "libegl1", "libxrender1", "libxi6",
+              "libgl1", "libsm6", "libxext6", "libxxf86vm1", "libxfixes3",
+          ], check=True)
+          subprocess.run(["pip", "-q", "install", "requests", "zstandard"], check=True)
+
+          sys.path.insert(0, "/content")
+          import skyloom_worker as sw
+          import socket, uuid
+
+          url = os.environ["SKYLOOM_URL"]
+          key = os.environ["WORKER_API_KEY"]
+          exit_idle = os.environ.get("EXIT_WHEN_IDLE", "true").lower() == "true"
+          max_idle = int(os.environ.get("MAX_IDLE_SECONDS", "45"))
+          warm_grace = int(os.environ.get("WARM_GRACE_SECONDS", "90"))
+          worker_id = f"gh-{socket.gethostname()[:6]}-{uuid.uuid4().hex[:4]}"
+
+          worker = sw.SkyloomWorker(
+              base_url=url,
+              api_key=key,
+              worker_id=worker_id,
+              use_drive_cache=False,
+              override_script_path=Path("/content/render_override.py"),
+          )
+          worker.run_forever(
+              exit_when_idle=exit_idle,
+              max_idle_seconds=max_idle,
+              warm_grace_seconds=warm_grace,
+          )
+          PY
+
+          echo "Starting Colab session on GPU=$GPU_TYPE (details sent privately to Skyloom dashboard)..."
+          # Use --auth=adc and silence detailed stdout in case this workflow lives in a public repo.
+          SESSION="skyloom-${GITHUB_RUN_ID}"
+          colab --auth=adc new -s "$SESSION" --gpu "$GPU_TYPE" >/dev/null
+          trap 'colab --auth=adc stop -s "$SESSION" >/dev/null 2>&1 || true' EXIT
+
+          colab --auth=adc upload -s "$SESSION" colab/skyloom_worker.py /content/skyloom_worker.py >/dev/null
+          colab --auth=adc upload -s "$SESSION" colab/render_override.py /content/render_override.py >/dev/null
+          colab --auth=adc exec -s "$SESSION" -f /tmp/skyloom_launch.py --timeout 0 \
+            --env "SKYLOOM_URL=$SKYLOOM_URL" \
+            --env "WORKER_API_KEY=$WORKER_API_KEY" \
+            --env "EXIT_WHEN_IDLE=$EXIT_WHEN_IDLE" \
+            --env "MAX_IDLE_SECONDS=$MAX_IDLE_SECONDS" \
+            --env "WARM_GRACE_SECONDS=$WARM_GRACE_SECONDS" \
+            >/dev/null
+          echo "Colab worker finished and session destroyed."
